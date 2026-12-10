@@ -121,13 +121,12 @@ class KeyMapper: ObservableObject {
     private var accessibilityTimer: Timer?
     private var terminateObserver: NSObjectProtocol?
 
-    // One source for every event we post. Events created with a nil source do
-    // not share modifier state with anything that follows. A fresh source also
-    // suppresses the next local hardware event for 0.25s by default, which
-    // would eat a real key or click right after a G-key modifier. Zero
-    // suppression keeps the physical keyboard and mouse live.
-    private let eventSource: CGEventSource? = {
-        let source = CGEventSource(stateID: .hidSystemState)
+    // Used only for flagsChanged. A private source with no suppression, so a
+    // modifier press does not touch the HID system's key-repeat state and does
+    // not swallow the next real key. Plain keys keep a nil source, matching
+    // v1.1.0; posting them through the HID system source made held turn keys stutter.
+    private let modifierEventSource: CGEventSource? = {
+        let source = CGEventSource(stateID: .privateState)
         source?.localEventsSuppressionInterval = 0
         return source
     }()
@@ -140,15 +139,14 @@ class KeyMapper: ObservableObject {
     // the main run loop (same thread that updates this) but from a C callback,
     // so the value is marked nonisolated.
     nonisolated(unsafe) private var latchedModifierFlags: CGEventFlags = []
+    nonisolated(unsafe) private var modifierTapWanted = false
     nonisolated(unsafe) private var eventTap: CFMachPort?
     private var eventTapSource: CFRunLoopSource?
 
     func checkAccessibility() {
         observeTermination()
         hasAccessibility = AXIsProcessTrusted()
-        if hasAccessibility {
-            ensureModifierTap()
-        } else {
+        if !hasAccessibility {
             print("[KeyMapper] Accessibility permission required")
             let options = [kAXTrustedCheckOptionPrompt.takeRetainedValue(): true] as CFDictionary
             AXIsProcessTrustedWithOptions(options)
@@ -179,7 +177,6 @@ class KeyMapper: ObservableObject {
                     self.hasAccessibility = trusted
                     if trusted {
                         print("[KeyMapper] Accessibility permission granted")
-                        self.ensureModifierTap()
                         timer.invalidate()
                         self.accessibilityTimer = nil
                     }
@@ -191,7 +188,6 @@ class KeyMapper: ObservableObject {
     // Handle a G13 key press/release. If the key has no mapping, it is ignored.
     func handleKey(name: String, isPressed: Bool, mapping: [String: KeyAction]) {
         guard hasAccessibility else { return }
-        ensureModifierTap()
         let source = "key:\(name)"
         guard let action = mapping[name] else {
             if !isPressed { releaseHeldModifier(source: source) }
@@ -206,17 +202,20 @@ class KeyMapper: ObservableObject {
     // `deadzone` is a radius in stick counts from center (128). The stick
     // travels about 128 counts either way, so values up to 120 still leave
     // a thin band at the edge that counts as a direction.
+    // A direction stays on until the stick returns `joystickHysteresis`
+    // counts back inside the deadzone. Without that, a drifting stick sitting
+    // on a high threshold posts keyDown/keyUp on every report and turning stutters.
     // If a direction has no mapping, it is ignored.
     func handleJoystickArrows(x: UInt8, y: UInt8, deadzone: Int, mapping: [String: KeyAction]) {
         guard hasAccessibility else { return }
-        ensureModifierTap()
         let center = 128
-        let zone = deadzone
+        let ix = Int(x)
+        let iy = Int(y)
 
-        let newUp    = Int(y) < (center - zone)
-        let newDown  = Int(y) > (center + zone)
-        let newLeft  = Int(x) < (center - zone)
-        let newRight = Int(x) > (center + zone)
+        let newUp    = directionEngaged(value: iy, center: center, deadzone: deadzone, held: joyUp, towardLow: true)
+        let newDown  = directionEngaged(value: iy, center: center, deadzone: deadzone, held: joyDown, towardLow: false)
+        let newLeft  = directionEngaged(value: ix, center: center, deadzone: deadzone, held: joyLeft, towardLow: true)
+        let newRight = directionEngaged(value: ix, center: center, deadzone: deadzone, held: joyRight, towardLow: false)
 
         if newUp != joyUp {
             joyUp = newUp
@@ -243,9 +242,21 @@ class KeyMapper: ObservableObject {
         guard !codes.isEmpty else { return }
         heldModifiers.removeAll()
         latchedModifierFlags = []
+        syncModifierTap()
         for code in codes {
             postFlagsChanged(keycode: code)
         }
+    }
+
+    // Counts the stick must travel back toward center before a direction key
+    // is released. Sixteen is enough to cover analog noise at a deadzone of
+    // 80–120, and it is clamped so a small deadzone can still release.
+    private static let joystickHysteresis = 16
+
+    private func directionEngaged(value: Int, center: Int, deadzone: Int, held: Bool, towardLow: Bool) -> Bool {
+        let margin = min(Self.joystickHysteresis, max(deadzone - 1, 0))
+        let zone = held ? deadzone - margin : deadzone
+        return towardLow ? value < center - zone : value > center + zone
     }
 
     private func dispatchJoystick(_ direction: String, active: Bool, mapping: [String: KeyAction]) {
@@ -281,6 +292,7 @@ class KeyMapper: ObservableObject {
             let previous = heldModifiers[source]
             heldModifiers[source] = keycode
             latchedModifierFlags = syntheticFlags
+            syncModifierTap()
             if let previous, previous != keycode {
                 postFlagsChanged(keycode: previous)
             }
@@ -288,6 +300,7 @@ class KeyMapper: ObservableObject {
         } else {
             guard heldModifiers.removeValue(forKey: source) != nil else { return }
             latchedModifierFlags = syntheticFlags
+            syncModifierTap()
             postFlagsChanged(keycode: keycode)
         }
     }
@@ -295,6 +308,7 @@ class KeyMapper: ObservableObject {
     private func releaseHeldModifier(source: String) {
         guard let keycode = heldModifiers.removeValue(forKey: source) else { return }
         latchedModifierFlags = syntheticFlags
+        syncModifierTap()
         postFlagsChanged(keycode: keycode)
     }
 
@@ -308,7 +322,7 @@ class KeyMapper: ObservableObject {
     // the session modifier state those later inputs consult.
     private func postFlagsChanged(keycode: UInt16) {
         guard let event = CGEvent(
-            keyboardEventSource: eventSource,
+            keyboardEventSource: modifierEventSource,
             virtualKey: CGKeyCode(keycode),
             keyDown: true
         ) else { return }
@@ -323,16 +337,40 @@ class KeyMapper: ObservableObject {
         event.post(tap: .cghidEventTap)
     }
 
+    // Same shape as v1.1.0 when this app is not holding a modifier and the
+    // binding has no flags of its own: nil source, flags left unset, no
+    // autorepeat override. Assigning an empty flag set, or building the event
+    // from the HID system source, made a held joystick turn key stutter.
+    // An app-held modifier is merged in only while one is actually down.
     private func sendKeyEvent(action: KeyAction, keyDown: Bool) {
         guard let event = CGEvent(
-            keyboardEventSource: eventSource,
+            keyboardEventSource: nil,
             virtualKey: CGKeyCode(action.keycode),
             keyDown: keyDown
         ) else { return }
 
-        event.flags = mergedFlags(extra: chordFlags(for: action))
-        event.setIntegerValueField(.keyboardEventAutorepeat, value: 0)
+        var flags = heldModifierMasks()
+        if action.shift   { flags.insert(.maskShift) }
+        if action.control { flags.insert(.maskControl) }
+        if action.option  { flags.insert(.maskAlternate) }
+        if action.command { flags.insert(.maskCommand) }
+        if !flags.isEmpty { event.flags = flags }
+
         event.post(tap: .cghidEventTap)
+    }
+
+    private func heldModifierMasks() -> CGEventFlags {
+        var flags: CGEventFlags = []
+        for code in Set(heldModifiers.values) {
+            switch code {
+            case 0x38, 0x3C: flags.insert(.maskShift)
+            case 0x3B, 0x3E: flags.insert(.maskControl)
+            case 0x3A, 0x3D: flags.insert(.maskAlternate)
+            case 0x37, 0x36: flags.insert(.maskCommand)
+            default: break
+            }
+        }
+        return flags
     }
 
     // Rebuild the four modifier classes from the physical keyboard, the
@@ -371,23 +409,27 @@ class KeyMapper: ObservableObject {
         return flags
     }
 
-    // Chord bindings use the left-side key, matching KeyAction.parse.
-    private func chordFlags(for action: KeyAction) -> CGEventFlags {
-        var flags: CGEventFlags = []
-        if action.shift   { flags.formUnion(Self.modifierBits(for: 0x38)) }
-        if action.control { flags.formUnion(Self.modifierBits(for: 0x3B)) }
-        if action.option  { flags.formUnion(Self.modifierBits(for: 0x3A)) }
-        if action.command { flags.formUnion(Self.modifierBits(for: 0x37)) }
-        return flags
-    }
-
     // MARK: - Event tap
 
-    // flagsChanged updates the system modifier state, but a following event
-    // that does not carry the flag clears it again. While a G-key modifier
-    // is held, stamp that flag onto keyboard and mouse events as they are
-    // delivered so a physical key and a click combine with it the way a
-    // real held Shift does. With nothing held, the tap leaves events alone.
+    // The tap exists only while this app is holding a modifier, and it does
+    // not listen to mouseMoved. A session tap on every mouse move runs on the
+    // same run loop as the G13 reports and was stalling joystick key edges.
+    // Clicks, drags, and physical keys are still stamped so shift-click and
+    // the keyboard combine with a held G-key modifier.
+    private func syncModifierTap() {
+        let wanted = !heldModifiers.isEmpty
+        modifierTapWanted = wanted
+        guard hasAccessibility else { return }
+        if wanted {
+            ensureModifierTap()
+            if let eventTap {
+                CGEvent.tapEnable(tap: eventTap, enable: true)
+            }
+        } else if let eventTap {
+            CGEvent.tapEnable(tap: eventTap, enable: false)
+        }
+    }
+
     private func ensureModifierTap() {
         guard hasAccessibility, eventTap == nil else { return }
 
@@ -414,7 +456,7 @@ class KeyMapper: ObservableObject {
 
     nonisolated fileprivate func stampHeldModifiers(onto event: CGEvent, type: CGEventType) {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let eventTap {
+            if modifierTapWanted, let eventTap {
                 CGEvent.tapEnable(tap: eventTap, enable: true)
             }
             return
@@ -472,7 +514,7 @@ class KeyMapper: ObservableObject {
             .leftMouseDown, .leftMouseUp, .leftMouseDragged,
             .rightMouseDown, .rightMouseUp, .rightMouseDragged,
             .otherMouseDown, .otherMouseUp, .otherMouseDragged,
-            .mouseMoved, .scrollWheel,
+            .scrollWheel,
         ]
         return types.reduce(0) { mask, type in
             mask | (CGEventMask(1) << CGEventMask(type.rawValue))

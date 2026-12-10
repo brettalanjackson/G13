@@ -93,7 +93,7 @@ jobs:
 
           On first launch, macOS Gatekeeper blocks the app because the developer cannot be verified. Right-click G13.app, choose Open, then Open again. After that, launch it normally and grant Accessibility permission when asked.
 
-          This build holds Shift, Control, Option, and Command (left or right) while the bound G key or joystick direction is held, including together with other G keys, the physical keyboard, and mouse clicks. The joystick deadzone slider goes up to 120.
+          This build holds Shift, Control, Option, and Command (left or right) while the bound G key or joystick direction is held, including together with other G keys, the physical keyboard, and mouse clicks. Plain keys and joystick directions are posted the same way as v1.1.0 while no modifier from the app is held. Joystick directions use a small hysteresis so a drifting stick at a high deadzone does not stutter. The deadzone slider goes up to 120.
 
           Unzip and drag G13.app to Applications.
           EOF
