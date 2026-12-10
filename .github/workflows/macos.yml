@@ -1,0 +1,108 @@
+# Release build of G13.app on a macOS runner.
+# The app is ad-hoc signed with the hardened runtime, matching the upstream
+# releases. It is not notarized. No Apple Developer account is required.
+name: Build macOS app
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Show Xcode
+        run: xcodebuild -version
+
+      - name: Build Release
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project G13.xcodeproj \
+            -scheme G13 \
+            -configuration Release \
+            -destination "generic/platform=macOS" \
+            -derivedDataPath build \
+            build \
+            ONLY_ACTIVE_ARCH=NO \
+            ARCHS="arm64 x86_64" \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            DEVELOPMENT_TEAM=""
+
+      - name: Ad-hoc sign
+        run: |
+          set -euo pipefail
+          APP="build/Build/Products/Release/G13.app"
+          if [[ ! -d "$APP" ]]; then
+            echo "G13.app was not produced"
+            find build -name 'G13.app' -type d || true
+            exit 1
+          fi
+          # "-" is an ad-hoc signature. --options runtime is the hardened runtime.
+          codesign --force --sign - --options runtime "$APP"
+          codesign --verify --verbose=2 "$APP"
+          codesign -dv --verbose=4 "$APP" 2>&1 | head -n 40
+          lipo -info "$APP/Contents/MacOS/G13"
+          # Gatekeeper will reject an un-notarized app. That is expected.
+          spctl --assess --type execute --verbose=2 "$APP" || true
+
+      - name: Zip G13.app
+        id: zip
+        run: |
+          set -euo pipefail
+          APP="build/Build/Products/Release/G13.app"
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            ZIP="G13-${GITHUB_REF_NAME}-macos.zip"
+          else
+            ZIP="G13-macos.zip"
+          fi
+          # ditto keeps the code signature, resource forks, and symlinks intact.
+          ditto -c -k --keepParent "$APP" "$ZIP"
+          echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
+          ls -lh "$ZIP"
+
+      - name: Upload zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.zip.outputs.zip }}
+          path: ${{ steps.zip.outputs.zip }}
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Attach zip to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ZIP: ${{ steps.zip.outputs.zip }}
+        run: |
+          set -euo pipefail
+          NOTES=$(cat <<EOF
+          Ad-hoc signed Release build of G13. Not notarized.
+
+          On first launch, macOS Gatekeeper blocks the app because the developer cannot be verified. Right-click G13.app, choose Open, then Open again. After that, launch it normally and grant Accessibility permission when asked.
+
+          This build holds Shift, Control, Option, and Command (left or right) while the bound G key or joystick direction is held, including together with other G keys, the physical keyboard, and mouse clicks. The joystick deadzone slider goes up to 120.
+
+          Unzip and drag G13.app to Applications.
+          EOF
+          )
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$ZIP" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "$ZIP" \
+              --title "G13 ${GITHUB_REF_NAME}" \
+              --notes "$NOTES"
+          fi
+          gh release view "$GITHUB_REF_NAME" --json url,assets
