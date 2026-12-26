@@ -197,6 +197,11 @@ class G13Device: ObservableObject {
             onJoystickChanged?(jx, jy)
         }
 
+        // Presses before releases. If G15 (Shift) and another key change in the
+        // same report, the other key must see Shift still held, and Shift must
+        // not come up until that key's press has been sent.
+        var presses: [String] = []
+        var releases: [String] = []
         for byteIndex in 3..<min(8, data.count) {
             let cur = data[byteIndex]
             let prev = previousReport[byteIndex]
@@ -209,12 +214,19 @@ class G13Device: ObservableObject {
                         let idx = (byteIndex - 3) * 8 + bit
                         let name = idx < G13Device.keyNames.count ? G13Device.keyNames[idx] : "?"
                         if G13Device.ignoredKeys.contains(name) { continue }
-                        if now { pressedKeys.insert(name) } else { pressedKeys.remove(name) }
-                        onKeyChanged?(name, now)
+                        if now {
+                            pressedKeys.insert(name)
+                            presses.append(name)
+                        } else {
+                            pressedKeys.remove(name)
+                            releases.append(name)
+                        }
                     }
                 }
             }
         }
+        for name in presses { onKeyChanged?(name, true) }
+        for name in releases { onKeyChanged?(name, false) }
         previousReport = data
     }
 }

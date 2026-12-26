@@ -135,6 +135,16 @@ class KeyMapper: ObservableObject {
     // Two keys can hold Shift at once; releasing one must not release the other.
     private var heldModifiers: [String: UInt16] = [:]
 
+    // Same key was already physically down before we posted it. Releasing
+    // our hold must leave that physical Shift alone.
+    private var physicalModifierAtPress: Set<UInt16> = []
+    // After release, keep ignoring keyState for these keys until the resync
+    // has had a chance to see the release. Otherwise a late key event that
+    // still carries Shift puts the modifier back and the next resync would
+    // believe it is a real Shift.
+    private var ignoredHardwareKeys: Set<UInt16> = []
+    private var releaseResyncGeneration: [UInt16: Int] = [:]
+
     // Copy of the synthetic modifier flags for the event tap. The tap runs on
     // the main run loop (same thread that updates this) but from a C callback,
     // so the value is marked nonisolated.
@@ -244,7 +254,9 @@ class KeyMapper: ObservableObject {
         latchedModifierFlags = []
         syncModifierTap()
         for code in codes {
+            ignoredHardwareKeys.insert(code)
             postFlagsChanged(keycode: code)
+            scheduleModifierResync(keycode: code)
         }
     }
 
@@ -290,18 +302,30 @@ class KeyMapper: ObservableObject {
         if keyDown {
             if heldModifiers[source] == keycode { return }
             let previous = heldModifiers[source]
+            if !heldModifiers.values.contains(keycode) {
+                // Sample the physical key before we post it. After the post,
+                // keyState can no longer tell our Shift from a real one.
+                // While a release is still settling, keyState can still show
+                // the Shift we posted. That is not a physical Shift.
+                if !ignoredHardwareKeys.contains(keycode),
+                   CGEventSource.keyState(.hidSystemState, key: CGKeyCode(keycode)) {
+                    physicalModifierAtPress.insert(keycode)
+                }
+                ignoredHardwareKeys.insert(keycode)
+            }
             heldModifiers[source] = keycode
             latchedModifierFlags = syntheticFlags
             syncModifierTap()
             if let previous, previous != keycode {
-                postFlagsChanged(keycode: previous)
+                noteModifierReleased(previous)
             }
             postFlagsChanged(keycode: keycode)
         } else {
-            guard heldModifiers.removeValue(forKey: source) != nil else { return }
+            guard let released = heldModifiers.removeValue(forKey: source) else { return }
             latchedModifierFlags = syntheticFlags
             syncModifierTap()
-            postFlagsChanged(keycode: keycode)
+            noteModifierReleased(released)
+            postFlagsChanged(keycode: released)
         }
     }
 
@@ -309,7 +333,38 @@ class KeyMapper: ObservableObject {
         guard let keycode = heldModifiers.removeValue(forKey: source) else { return }
         latchedModifierFlags = syntheticFlags
         syncModifierTap()
+        noteModifierReleased(keycode)
         postFlagsChanged(keycode: keycode)
+    }
+
+    // Stop counting this keycode as ours once nothing is holding it, but keep
+    // ignoring HID key state until the resync finishes. A flagsChanged posted
+    // in that window must not read our own Shift back in.
+    private func noteModifierReleased(_ keycode: UInt16) {
+        guard !heldModifiers.values.contains(keycode) else { return }
+        ignoredHardwareKeys.insert(keycode)
+        scheduleModifierResync(keycode: keycode)
+    }
+
+    private func scheduleModifierResync(keycode: UInt16) {
+        let generation = (releaseResyncGeneration[keycode] ?? 0) + 1
+        releaseResyncGeneration[keycode] = generation
+        let passes: [(TimeInterval, Bool)] = [(0.03, false), (0.12, true)]
+        for (delay, finalPass) in passes {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, self.releaseResyncGeneration[keycode] == generation else { return }
+                // Another modifier may still be held. Only skip if this key
+                // itself is down again.
+                guard !self.heldModifiers.values.contains(keycode) else { return }
+                // A key event that was stamped with Shift can land after the
+                // release and put Shift back. Post the cleared state again.
+                self.postFlagsChanged(keycode: keycode)
+                if finalPass {
+                    self.ignoredHardwareKeys.remove(keycode)
+                    self.physicalModifierAtPress.remove(keycode)
+                }
+            }
+        }
     }
 
     // MARK: - CGEvent injection
@@ -403,8 +458,18 @@ class KeyMapper: ObservableObject {
     // and released independently.
     private func hardwareModifierFlags() -> CGEventFlags {
         var flags: CGEventFlags = []
-        for code in Self.sidedModifierKeycodes where CGEventSource.keyState(.hidSystemState, key: CGKeyCode(code)) {
-            flags.formUnion(Self.modifierBits(for: code))
+        for code in Self.sidedModifierKeycodes {
+            // Our own posted Shift shows up in keyState on some macOS versions.
+            // Trust the sample taken before we posted it, and the other keys.
+            if ignoredHardwareKeys.contains(code) {
+                if physicalModifierAtPress.contains(code) {
+                    flags.formUnion(Self.modifierBits(for: code))
+                }
+                continue
+            }
+            if CGEventSource.keyState(.hidSystemState, key: CGKeyCode(code)) {
+                flags.formUnion(Self.modifierBits(for: code))
+            }
         }
         return flags
     }
