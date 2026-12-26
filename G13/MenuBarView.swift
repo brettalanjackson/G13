@@ -70,6 +70,7 @@ struct MenuBarView: View {
             Divider()
 
             Button("Quit G13") {
+                keyMapper.releaseAllHeldModifiers()
                 device.stopMonitoring()
                 NSApplication.shared.terminate(nil)
             }
@@ -78,6 +79,11 @@ struct MenuBarView: View {
         .padding(8)
         .onAppear {
             startG13()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+            // A held G-key Shift is real session state. Release it before exit
+            // so quitting cannot leave Shift stuck down.
+            keyMapper.releaseAllHeldModifiers()
         }
     }
 
@@ -98,8 +104,8 @@ struct MenuBarView: View {
         }
 
         device.onDeviceDisconnected = {
-            // Nothing special needed; the UI updates automatically
-            // via the @Published isConnected property.
+            // The key-up report will never arrive after an unplug.
+            keyMapper.releaseAllHeldModifiers()
             print("[MenuBarView] G13 disconnected, waiting for reconnection...")
         }
 
@@ -137,6 +143,10 @@ struct MenuBarView: View {
     }
 
     private func switchProfile(_ index: Int) {
+        guard index != profileManager.activeProfileIndex else { return }
+        // The key-up that follows may belong to a different binding. Drop
+        // held modifiers first so the previous profile's Shift cannot stick.
+        keyMapper.releaseAllHeldModifiers()
         profileManager.switchToProfile(at: index)
         applyActiveProfile()
         updateLCDStatus()

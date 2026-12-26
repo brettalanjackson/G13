@@ -519,8 +519,10 @@ struct ContentView: View {
         // Normalize joystick position: 0-255 -> -1...1
         let nx = (CGFloat(device.joystickX) - 128) / 128
         let ny = (CGFloat(device.joystickY) - 128) / 128
-        // Deadzone radius as fraction of full range
-        let dzFraction = CGFloat(profileManager.joystickDeadzone) / 128
+        // Deadzone radius as a fraction of the ~128 counts from center.
+        // Cap the drawing at the outer circle so a large deadzone (up to 120)
+        // stays inside the widget instead of spilling past it.
+        let dzFraction = min(max(CGFloat(profileManager.joystickDeadzone) / 128, 0), 1)
 
         return VStack(spacing: 8) {
             ZStack {
@@ -561,13 +563,13 @@ struct ContentView: View {
                         get: { Double(profileManager.joystickDeadzone) },
                         set: { profileManager.joystickDeadzone = Int($0) }
                     ),
-                    in: 5...80, step: 5
+                    in: 5...120, step: 5
                 ) { editing in
                     if !editing { profileManager.save() }
                 }
                 Text("\(profileManager.joystickDeadzone)")
                     .font(.system(size: 10, design: .monospaced))
-                    .frame(width: 24)
+                    .frame(width: 32)
             }
         }
     }
@@ -619,13 +621,15 @@ struct ContentView: View {
         if modifiers.contains(.option)  { parts.append("ALT") }
         if modifiers.contains(.shift)   { parts.append("SHIFT") }
 
-        let keyName = KeyMapper.macKeycodes.first(where: { $0.value == keyCode })?.key
+        let keyName = KeyMapper.keyName(for: keyCode)
 
         if let keyName = keyName {
             let modifierNames: Set<String> = [
                 "SHIFT", "LEFTSHIFT", "RIGHTSHIFT",
-                "CTRL", "CONTROL", "ALT", "OPTION",
-                "CMD", "COMMAND", "CAPSLOCK"
+                "CTRL", "CONTROL", "LEFTCTRL", "LEFTCONTROL", "RIGHTCTRL", "RIGHTCONTROL",
+                "ALT", "OPTION", "LEFTALT", "LEFTOPTION", "RIGHTALT", "RIGHTOPTION",
+                "CMD", "COMMAND", "LEFTCMD", "LEFTCOMMAND", "RIGHTCMD", "RIGHTCOMMAND",
+                "CAPSLOCK"
             ]
             if modifierNames.contains(keyName) {
                 parts = [keyName]
