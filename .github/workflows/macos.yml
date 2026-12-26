@@ -15,7 +15,9 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-26
+    # Apple silicon runners have been cancelled before a machine is assigned.
+    # The Intel macOS 26 runner still builds the same universal app.
+    runs-on: macos-26-intel
     steps:
       - name: Check out
         uses: actions/checkout@v4
